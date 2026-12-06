@@ -1,415 +1,216 @@
-// Функции администратора: панель, списки заявок, статусы, ответ клиенту,
-// выставление счёта в звёздах и возврат.
+// Разбор входящих обновлений Telegram и маршрутизация по сценариям.
 
-import { LIMITS, STAR_RATE_RUB, SERVICES, EMOJI_PACK, getService, starsFor } from './config.js';
-import { render } from './telegram.js';
-import {
-  esc, LINE, orderNo, STATUS, statusText, btn, urlBtn, kb, fmtRub, payLine,
-  fmtDate, fmtShortDate, clip,
-} from './ui.js';
-import { sendInvoiceToClient, refundOrder, starsToRub } from './payments.js';
+import { createTelegram, render } from './telegram.js';
+import { createStore } from './store.js';
+import { TEXT } from './config.js';
+import { esc, btn, kb } from './ui.js';
+import * as U from './user.js';
+import * as A from './admin.js';
+import * as P from './payments.js';
 
-// Админ-доступ работает только если запрос прошёл проверку секрета webhook
-// (иначе чужой POST мог бы подделать ID администратора).
-export const isAdmin = (app, chatId) => app.secured && app.admins.includes(String(chatId));
-
-const TRANSITIONS = {
-  new: ['accepted', 'rejected'],
-  accepted: ['done', 'rejected'],
-  done: [],
-  rejected: [],
-  cancelled: [],
-};
-
-const GROUPS = {
-  new: ['new'],
-  accepted: ['accepted'],
-  done: ['done'],
-  closed: ['rejected', 'cancelled'],
-};
-
-const ACTION_LABEL = { accepted: '✅ Принять', done: '🏁 Завершить', rejected: '✖️ Отклонить' };
-const groupOf = (status) => Object.keys(GROUPS).find((g) => GROUPS[g].includes(status)) || 'new';
-
-// ---------- тексты и клавиатуры ----------
-
-export function adminOrderText(order, tz, title) {
-  const who = [esc(order.name), order.username ? `(@${esc(order.username)})` : ''].filter(Boolean).join(' ');
-  return (
-    `${title || `<b>📋 Заявка ${orderNo(order.id)}</b>`}\n${LINE}\n` +
-    `<b>Статус:</b> ${statusText(order.status)}\n` +
-    `<b>Оплата:</b> ${payLine(order)}\n` +
-    `<b>Услуга:</b> ${esc(order.serviceTitle)} · ${esc(order.price)}\n` +
-    `<b>Клиент:</b> ${who} · <code>${order.userId}</code>\n` +
-    `<b>Контакт:</b> ${esc(order.contact)}\n` +
-    `<b>Создана:</b> ${fmtDate(order.createdAt, tz)}\n\n` +
-    `<b>Задача:</b>\n${esc(order.idea)}`
-  );
+function makeApp(env, secured) {
+  const contact = String(env.CONTACT_USERNAME || '').trim().replace(/^@/, '');
+  return {
+    tg: createTelegram(env.TELEGRAM_TOKEN),
+    store: createStore(env.ORDERS),
+    secured,
+    admins: String(env.ADMIN_CHAT_ID || '').split(',').map((s) => s.trim()).filter(Boolean),
+    tz: env.TIMEZONE || 'Europe/Moscow',
+    contactUsername: /^[A-Za-z0-9_]{4,32}$/.test(contact) ? contact : '',
+  };
 }
 
-export function adminOrderKeyboard(order) {
-  const rows = [];
-  const acts = (TRANSITIONS[order.status] || []).map((s) => btn(ACTION_LABEL[s], `adm:set:${order.id}:${s}`));
-  if (acts.length) rows.push(acts);
+function makeCtx(app, chatId, from, msg) {
+  return {
+    app,
+    chatId,
+    from,
+    msg,
+    say: (text, markup) =>
+      app.tg.call('sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', reply_markup: markup }),
+  };
+}
 
-  if (!order.paid && ['new', 'accepted'].includes(order.status)) {
-    rows.push([btn(order.invoice ? '💳 Изменить / повторить счёт' : '💳 Выставить счёт в ⭐', `adm:inv:${order.id}`)]);
-  } else if (order.paid && !order.refunded) {
-    rows.push([btn(`↩️ Вернуть ${order.paid.stars} ⭐`, `adm:refund:${order.id}`)]);
+export async function handleUpdate(update, env, secured) {
+  const app = makeApp(env, secured);
+  if (update.pre_checkout_query) return P.handlePreCheckout(app, update.pre_checkout_query);
+  if (update.callback_query) return onCallback(app, update.callback_query);
+  if (update.message) return onMessage(app, update.message);
+  // Остальные типы обновлений (edited_message, my_chat_member и т.п.) не нужны.
+}
+
+// ---------- callback-кнопки ----------
+
+async function onCallback(app, cb) {
+  const msg = cb.message?.chat ? cb.message : null;
+  const chatId = msg?.chat?.id ?? cb.from?.id;
+  let res;
+
+  try {
+    if (msg && msg.chat.type !== 'private') {
+      res = undefined; // работаем только в личных чатах
+    } else {
+      res = await routeCallback(makeCtx(app, chatId, cb.from, msg), String(cb.data || ''));
+    }
+  } catch (e) {
+    console.error('[callback] ошибка:', e?.stack || e);
+    res = { alert: 'Что-то пошло не так. Попробуйте ещё раз.' };
   }
 
-  const profile = order.username ? `https://t.me/${order.username}` : `tg://user?id=${order.userId}`;
-  rows.push([btn('💬 Ответить', `adm:reply:${order.userId}:${order.id}`), urlBtn('👤 Профиль', profile)]);
-  rows.push([btn('‹ К списку', `adm:list:${groupOf(order.status)}:0`), btn('⚙️ Панель', 'adm:home')]);
-  return kb(rows);
-}
-
-// ---------- экраны ----------
-
-export async function adminHome(ctx) {
-  const all = await ctx.app.store.listAll();
-  const n = (g) => all.filter((o) => GROUPS[g].includes(o.status)).length;
-  const stars = all.reduce((sum, o) => sum + (o.paidStars || 0), 0);
-  const paidCount = all.filter((o) => o.paidStars > 0).length;
-  const text =
-    `<b>⚙️ Панель администратора</b>\n${LINE}\n` +
-    `${STATUS.new.emoji} Новых: <b>${n('new')}</b>\n` +
-    `${STATUS.accepted.emoji} В работе: <b>${n('accepted')}</b>\n` +
-    `${STATUS.done.emoji} Завершённых: <b>${n('done')}</b>\n` +
-    `${STATUS.rejected.emoji} Закрытых: <b>${n('closed')}</b>\n\n` +
-    `⭐ Получено: <b>${stars} ⭐</b> (≈ ${fmtRub(starsToRub(stars))}) · оплаченных заявок: ${paidCount}\n` +
-    `📊 Всего заявок: ${all.length}`;
-  return render(ctx.app.tg, ctx, {
-    text,
-    kb: kb([
-      [btn(`${STATUS.new.emoji} Новые (${n('new')})`, 'adm:list:new:0'), btn(`${STATUS.accepted.emoji} В работе (${n('accepted')})`, 'adm:list:accepted:0')],
-      [btn(`${STATUS.done.emoji} Завершённые (${n('done')})`, 'adm:list:done:0'), btn(`${STATUS.rejected.emoji} Закрытые (${n('closed')})`, 'adm:list:closed:0')],
-      [btn('‹ В меню', 'menu')],
-    ]),
+  const alert = res && typeof res.alert === 'string' ? res.alert : undefined;
+  await app.tg.call('answerCallbackQuery', {
+    callback_query_id: cb.id,
+    text: alert,
+    show_alert: Boolean(alert && alert.length > 60),
   });
 }
 
-const GROUP_TITLE = {
-  new: '🆕 Новые заявки',
-  accepted: '🟡 Заявки в работе',
-  done: '✅ Завершённые заявки',
-  closed: '✖️ Закрытые заявки',
-};
-
-async function adminList(ctx, group, offset) {
-  if (!GROUPS[group]) group = 'new';
-  const all = await ctx.app.store.listAll();
-  const items = all.filter((o) => GROUPS[group].includes(o.status));
-  const size = LIMITS.adminPageSize;
-  offset = Math.max(0, Math.min(Number(offset) || 0, Math.max(0, items.length - 1)));
-  offset -= offset % size;
-  const page = items.slice(offset, offset + size);
-
-  const rows = page.map((o) => [
-    btn(
-      clip(`${orderNo(o.id)} · ${o.service || ''} · ${fmtShortDate(o.createdAt, ctx.app.tz)}${o.paidStars ? ` · ⭐${o.paidStars}` : ''}`, 60),
-      `adm:view:${o.id}`,
-    ),
-  ]);
-  const nav = [];
-  if (offset > 0) nav.push(btn('‹ Раньше', `adm:list:${group}:${offset - size}`));
-  if (offset + size < items.length) nav.push(btn('Дальше ›', `adm:list:${group}:${offset + size}`));
-  if (nav.length) rows.push(nav);
-  rows.push([btn('⚙️ Панель', 'adm:home')]);
-
-  const text =
-    `<b>${GROUP_TITLE[group]}</b>\n${LINE}\n` +
-    (items.length ? `Показано ${offset + 1}–${offset + page.length} из ${items.length}. Выберите заявку:` : 'Здесь пока пусто.');
-  return render(ctx.app.tg, ctx, { text, kb: kb(rows) });
-}
-
-async function adminView(ctx, id) {
-  const order = await ctx.app.store.getOrder(id);
-  if (!order) return { alert: 'Заявка не найдена' };
-  return render(ctx.app.tg, ctx, {
-    text: adminOrderText(order, ctx.app.tz),
-    kb: adminOrderKeyboard(order),
-  });
-}
-
-const openRow = [btn('📦 Мои заявки', 'my')];
-const STATUS_NOTICE = {
-  accepted: (o) =>
-    `🟡 <b>Заявка ${orderNo(o.id)} принята в работу</b>\n${LINE}\n` +
-    `Мы свяжемся с вами по указанному контакту, уточним детали и назовём стоимость. ` +
-    `После согласования выставим счёт в ⭐ прямо здесь, в боте.`,
-  done: (o) =>
-    `✅ <b>Заявка ${orderNo(o.id)} завершена</b>\n${LINE}\nСпасибо, что выбрали Xuvru Studio! ✨`,
-  rejected: (o) =>
-    `✖️ <b>Заявка ${orderNo(o.id)} отклонена</b>\n${LINE}\n` +
-    `К сожалению, взяться за неё не получится. Если остались вопросы — напишите нам через раздел «Связаться».`,
-};
-
-async function adminSet(ctx, id, status) {
-  const { store, tg } = ctx.app;
-  const order = await store.getOrder(id);
-  if (!order) return { alert: 'Заявка не найдена' };
-  if (!(TRANSITIONS[order.status] || []).includes(status)) {
-    // Кнопку нажали повторно или заявку уже изменил другой админ.
-    await adminView(ctx, id);
-    return { alert: `Статус уже: ${STATUS[order.status]?.label || order.status}` };
-  }
-  const updated = await store.setStatus(order, status);
-  await tg.call('sendMessage', {
-    chat_id: order.userId,
-    text: STATUS_NOTICE[status](updated),
-    parse_mode: 'HTML',
-    reply_markup: kb([openRow]),
-  });
-  await adminView(ctx, id);
-  return { alert: `Статус: ${STATUS[status].label}` };
-}
-
-// ---------- счёт в звёздах ----------
-
-async function adminInvoiceStart(ctx, id) {
-  const order = await ctx.app.store.getOrder(id);
-  if (!order) return { alert: 'Заявка не найдена' };
-  if (order.paid) return { alert: 'Заявка уже оплачена' };
-  if (!['new', 'accepted'].includes(order.status)) return { alert: 'Счёт можно выставить только по активной заявке' };
-
-  await ctx.app.store.setState(ctx.chatId, { step: 'invoice', order: order.id });
-  const svc = getService(order.service);
-  const rows = [];
-  if (svc?.fromRub) {
-    rows.push([btn(`Взять ${fmtRub(svc.fromRub)} (≈ ${starsFor(svc.fromRub)} ⭐)`, `adm:invq:${order.id}:${svc.fromRub}`)]);
-  }
-  rows.push([btn('‹ Назад к заявке', `adm:view:${order.id}`)]);
-  return render(ctx.app.tg, ctx, {
-    text:
-      `<b>💳 Счёт по заявке ${orderNo(order.id)}</b>\n${LINE}\n` +
-      `${esc(order.serviceTitle)} · ${esc(order.price)}\n\n` +
-      `Отправьте сумму в рублях числом, например <code>1500</code>.\n` +
-      `Бот переведёт её в ⭐ по курсу 1 ⭐ = ${String(STAR_RATE_RUB).replace('.', ',')} ₽ (округление вверх).`,
-    kb: kb(rows),
-  });
-}
-
-async function showInvoiceConfirm(ctx, order, rub) {
-  const stars = starsFor(rub);
-  await ctx.app.store.setState(ctx.chatId, { step: 'invconfirm', order: order.id, rub, stars });
-  return render(ctx.app.tg, ctx, {
-    text:
-      `<b>💳 Проверьте счёт</b>\n${LINE}\n` +
-      `Заявка: ${orderNo(order.id)} · ${esc(order.serviceTitle)}\n` +
-      `Сумма: <b>${fmtRub(rub)}</b> → <b>${stars} ⭐</b>\n\n` +
-      `Клиенту придёт счёт с кнопкой «Оплатить».`,
-    kb: kb([
-      [btn(`✅ Отправить счёт на ${stars} ⭐`, 'adm:invsend')],
-      [btn('✏️ Другая сумма', `adm:inv:${order.id}`), btn('Отмена', `adm:view:${order.id}`)],
-    ]),
-  });
-}
-
-async function adminInvoiceQuick(ctx, id, rub) {
-  const order = await ctx.app.store.getOrder(id);
-  if (!order) return { alert: 'Заявка не найдена' };
-  return showInvoiceConfirm(ctx, order, Number(rub));
-}
-
-/** Админ прислал сумму текстом (состояние invoice). */
-export async function adminInvoiceAmount(ctx, st, text) {
-  const rub = Number(String(text).replace(/\s/g, '').replace(',', '.'));
-  if (!Number.isFinite(rub) || rub < LIMITS.invoiceMinRub || rub > LIMITS.invoiceMaxRub || !Number.isInteger(rub)) {
-    return ctx.say(`Нужна целая сумма в рублях от ${LIMITS.invoiceMinRub} до ${LIMITS.invoiceMaxRub}, например 1500.`);
-  }
-  const order = await ctx.app.store.getOrder(st.order);
-  if (!order) return ctx.say('Заявка не найдена.');
-  return showInvoiceConfirm(ctx, order, rub);
-}
-
-async function adminInvoiceSend(ctx) {
+async function routeCallback(ctx, data) {
+  const parts = data.split(':');
+  const [head, arg] = parts;
   const { store } = ctx.app;
-  const st = await store.getState(ctx.chatId);
-  if (!st || st.step !== 'invconfirm') return { alert: 'Сессия устарела. Откройте заявку и начните заново.' };
 
-  const order = await store.getOrder(st.order);
-  if (!order) return { alert: 'Заявка не найдена' };
-  if (order.paid) return { alert: 'Заявка уже оплачена' };
-  if (!['new', 'accepted'].includes(order.status)) return { alert: 'Заявка уже закрыта' };
-
-  const updated = await store.saveOrder({ ...order, invoice: { rub: st.rub, stars: st.stars, at: Date.now() } });
-  const r = await sendInvoiceToClient(ctx.app, updated);
-  await store.clearState(ctx.chatId);
-
-  if (!r.ok) {
-    await store.saveOrder(order); // откатываем: счёт клиенту не ушёл
-    await adminView(ctx, order.id);
-    return {
-      alert: `Не удалось отправить счёт: ${r.description || 'ошибка Telegram'}. Возможно, клиент заблокировал бота.`,
-    };
+  switch (head) {
+    case 'menu':
+      await store.clearState(ctx.chatId);
+      return U.showMenu(ctx);
+    case 'cat': return U.showCatalog(ctx);
+    case 'svc': return U.showService(ctx, arg);
+    case 'more': return U.showMore(ctx, arg);
+    case 'order': return U.startOrder(ctx, arg);
+    case 'usecontact': return U.useUsername(ctx);
+    case 'edit': return U.editField(ctx, arg);
+    case 'confirm': return U.confirmOrder(ctx);
+    case 'faq': return arg !== undefined ? U.showFaqItem(ctx, arg) : U.showFaq(ctx);
+    case 'pay': return P.payNow(ctx, Number(arg));
+    case 'my': return arg ? U.showMyOrder(ctx, Number(arg)) : U.showMyOrders(ctx);
+    case 'ocancel': return U.cancelMyOrder(ctx, Number(arg));
+    case 'about': return U.showAbout(ctx);
+    case 'contact': return U.showContact(ctx);
+    case 'msg': return U.startMessage(ctx);
+    case 'help': return U.showHelp(ctx);
+    case 'cancel':
+      await store.clearState(ctx.chatId);
+      return cancelledScreen(ctx);
+    case 'adm': return A.handleAdminCallback(ctx, parts);
+    default: return { alert: 'Эта кнопка устарела. Откройте меню: /start' };
   }
-  await adminView(ctx, order.id);
-  return { alert: `Счёт на ${st.stars} ⭐ отправлен клиенту` };
 }
 
-// ---------- возврат ----------
+const cancelledScreen = (ctx) =>
+  render(ctx.app.tg, ctx, { text: '✖️ Действие отменено.', kb: kb([[btn('‹ В меню', 'menu')]]) });
 
-async function adminRefundAsk(ctx, id) {
-  const order = await ctx.app.store.getOrder(id);
-  if (!order?.paid || order.refunded) return { alert: 'Возвращать нечего' };
-  return render(ctx.app.tg, ctx, {
-    text:
-      `<b>↩️ Вернуть оплату?</b>\n${LINE}\n` +
-      `Заявка ${orderNo(order.id)} · <b>${order.paid.stars} ⭐</b> вернутся клиенту на баланс Telegram.\n` +
-      `Действие необратимо.`,
-    kb: kb([
-      [btn(`↩️ Да, вернуть ${order.paid.stars} ⭐`, `adm:refundok:${order.id}`)],
-      [btn('Отмена', `adm:view:${order.id}`)],
-    ]),
-  });
-}
+// ---------- сообщения и команды ----------
 
-async function adminRefundDo(ctx, id) {
-  const order = await ctx.app.store.getOrder(id);
-  if (!order?.paid || order.refunded) return { alert: 'Возвращать нечего' };
-  const r = await refundOrder(ctx.app, order);
-  await adminView(ctx, id);
-  return { alert: r.ok ? 'Звёзды возвращены клиенту ↩️' : `Не удалось вернуть: ${r.description}` };
-}
+async function onMessage(app, msg) {
+  if (msg.chat?.type !== 'private') return;
+  const ctx = makeCtx(app, msg.chat.id, msg.from, null);
+  const text = typeof msg.text === 'string' ? msg.text.trim() : '';
 
-// ---------- ответ клиенту ----------
+  try {
+    if (msg.successful_payment) return await P.handleSuccessfulPayment(app, msg);
+    if (Array.isArray(msg.photo) && msg.photo.length && A.isAdmin(app, ctx.chatId)) {
+      return await A.adminHandlePhoto(ctx, msg);
+    }
+    if (text.startsWith('/')) return await onCommand(ctx, text);
 
-async function adminReplyStart(ctx, userId, orderId) {
-  await ctx.app.store.setState(ctx.chatId, { step: 'reply', to: Number(userId), order: Number(orderId) || 0 });
-  return render(ctx.app.tg, ctx, {
-    text: `<b>💬 Ответ клиенту</b>\n${LINE}\nОтправьте следующим сообщением текст — бот перешлёт его клиенту.\n\nОтмена — /cancel`,
-    kb: kb([[btn('Отмена', 'cancel')]]),
-  });
-}
+    const st = await app.store.getState(ctx.chatId);
 
-/** Текст администратора в режиме ответа клиенту. */
-export async function adminSendReply(ctx, state, text) {
-  const { tg, store } = ctx.app;
-  const ref = state.order ? ` по заявке ${orderNo(state.order)}` : '';
-  const r = await tg.call('sendMessage', {
-    chat_id: state.to,
-    text: `<b>✦ Xuvru Studio</b> · сообщение${ref}\n${LINE}\n${esc(text)}`,
-    parse_mode: 'HTML',
-  });
-  await store.clearState(ctx.chatId);
-  const note = r.ok
-    ? '✅ Сообщение отправлено клиенту.'
-    : 'Не удалось отправить: клиент мог заблокировать бота. Свяжитесь с ним напрямую.';
-  return tg.call('sendMessage', {
-    chat_id: ctx.chatId,
-    text: note,
-    reply_markup: kb([[btn('⚙️ Панель', 'adm:home')]]),
-  });
-}
+    if (!text) {
+      return st
+        ? ctx.say('Пожалуйста, отправьте ответ текстом.')
+        : ctx.say('Я понимаю только текстовые сообщения. Откройте меню:', U.mainMenu(A.isAdmin(app, ctx.chatId)));
+    }
 
-/**
- * Админ прислал фото. Подпись «1»…«5» или id услуги (simple, menu, leads, catalog, custom)
- * привязывает фото к услуге; «1 удалить» убирает. Без подписи — просто показываем file_id.
- */
-export async function adminHandlePhoto(ctx, msg) {
-  const { store, tg } = ctx.app;
-  const fileId = msg.photo[msg.photo.length - 1].file_id; // самый большой размер
-  const [key, flag] = String(msg.caption || '').trim().toLowerCase().split(/\s+/);
+    if (st?.step === 'reply') {
+      if (!A.isAdmin(app, ctx.chatId)) {
+        await app.store.clearState(ctx.chatId);
+        return ctx.say('Действие недоступно.');
+      }
+      if (text.length > 3500) return ctx.say('Слишком длинное сообщение (максимум 3500 символов). Сократите.');
+      return A.adminSendReply(ctx, st, text);
+    }
 
-  const list = SERVICES.map((s, i) => `${i + 1} — ${s.icon} ${esc(s.title)}`).join('\n');
-  const svc = /^[1-9]$/.test(key || '') ? SERVICES[Number(key) - 1] : getService(key);
+    if (st?.step === 'invoice' || st?.step === 'invconfirm') {
+      if (!A.isAdmin(app, ctx.chatId)) {
+        await app.store.clearState(ctx.chatId);
+        return ctx.say('Действие недоступно.');
+      }
+      return st.step === 'invoice'
+        ? await A.adminInvoiceAmount(ctx, st, text)
+        : ctx.say('Подтвердите или отмените счёт кнопками под сообщением выше.');
+    }
 
-  if (!svc) {
-    return tg.call('sendMessage', {
-      chat_id: ctx.chatId,
-      parse_mode: 'HTML',
-      text:
-        `🖼 <b>Фото получено</b>\n${LINE}\n` +
-        `Чтобы привязать его к услуге, отправьте фото снова с подписью — номером услуги:\n${list}\n\n` +
-        `file_id этого фото:\n<code>${esc(fileId)}</code>`,
-    });
+    if (st) return await U.handleStepText(ctx, st, text);
+
+    return ctx.say('Не совсем понял. Воспользуйтесь меню или /help.', U.mainMenu(A.isAdmin(app, ctx.chatId)));
+  } catch (e) {
+    console.error('[message] ошибка:', e?.stack || e);
+    await ctx.say('Произошла ошибка. Попробуйте ещё раз или начните с /start.');
   }
-
-  if (flag === 'удалить' || flag === 'delete') {
-    await store.delImage(svc.id);
-    return tg.call('sendMessage', { chat_id: ctx.chatId, text: `🗑 Фото для «${svc.title}» удалено.` });
-  }
-
-  await store.setImage(svc.id, fileId);
-  return tg.call('sendMessage', {
-    chat_id: ctx.chatId,
-    parse_mode: 'HTML',
-    text: `✅ Фото для «${esc(svc.title)}» сохранено. Откройте каталог и проверьте.`,
-    reply_markup: kb([[btn('🛍 Открыть каталог', 'cat')]]),
-  });
 }
 
-/**
- * /check — проверка премиум-эмодзи. Бот берёт набор EMOJI_PACK, достаёт custom_emoji_id
- * и отправляет сообщение с тегами <tg-emoji>. Если эмодзи в сообщении анимированные
- * из набора — боту это разрешено; если обычные — нет (или не хватает прав у бота).
- */
-export async function adminCheckEmoji(ctx) {
+async function onCommand(ctx, text) {
+  const m = text.match(/^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/);
+  const cmd = m ? m[1].toLowerCase() : '';
+  const { store, tg, admins } = ctx.app;
+  const admin = A.isAdmin(ctx.app, ctx.chatId);
+
+  switch (cmd) {
+    case 'start':
+    case 'menu':
+      await store.clearState(ctx.chatId);
+      return U.showMenu(ctx);
+    case 'help': return U.showHelp(ctx);
+    case 'catalog': return U.showCatalog(ctx);
+    case 'faq': return U.showFaq(ctx);
+    case 'orders': return U.showMyOrders(ctx);
+    case 'about': return U.showAbout(ctx);
+    case 'contact': return U.showContact(ctx);
+    case 'cancel': {
+      const st = await store.getState(ctx.chatId);
+      await store.clearState(ctx.chatId);
+      return ctx.say(st ? 'Действие отменено.' : 'Сейчас нечего отменять.', U.mainMenu(admin));
+    }
+    case 'id':
+      return ctx.say(`Ваш chat ID: <code>${ctx.chatId}</code>`);
+    case 'admin':
+      if (admin) return A.adminHome(ctx);
+      if (!ctx.app.secured && admins.includes(String(ctx.chatId))) {
+        return ctx.say('Админ-доступ отключён: не задан секрет <code>WEBHOOK_SECRET</code>. См. README.');
+      }
+      break; // для остальных — как неизвестная команда
+    case 'init':
+      if (admin) return initBot(ctx);
+      break;
+    case 'check':
+      if (admin) return A.adminCheckEmoji(ctx);
+      break;
+  }
+  return ctx.say(`Неизвестная команда: ${esc(text.split(/\s/)[0])}\nСписок команд — /help`, U.mainMenu(admin));
+}
+
+/** Админ-команда: регистрирует список команд и описание бота в Telegram. */
+async function initBot(ctx) {
   const { tg } = ctx.app;
-  const r = await tg.call('getStickerSet', { name: EMOJI_PACK });
-  if (!r.ok) {
-    return ctx.say(`Не удалось получить набор <code>${esc(EMOJI_PACK)}</code>: ${esc(r.description || 'ошибка Telegram')}`);
-  }
-  const set = r.result;
-  if (set.sticker_type !== 'custom_emoji') {
-    return ctx.say(`Набор «${esc(set.title)}» — не набор премиум-эмодзи (тип: ${esc(set.sticker_type)}).`);
-  }
-  const items = (set.stickers || []).filter((s) => s.custom_emoji_id).slice(0, 8);
-  if (!items.length) return ctx.say('В наборе нет эмодзи с custom_emoji_id.');
-
-  const tag = (s) => `<tg-emoji emoji-id="${esc(s.custom_emoji_id)}">${esc(s.emoji || '⭐')}</tg-emoji>`;
-  const sent = await tg.call('sendMessage', {
-    chat_id: ctx.chatId,
-    parse_mode: 'HTML',
-    text:
-      `<b>${items.map(tag).join(' ')} Тест премиум-эмодзи</b>\n${LINE}\n` +
-      `Набор: «${esc(set.title)}», эмодзи в нём: ${set.stickers.length}.\n` +
-      `Если выше вы видите эмодзи из этого набора — бот может их использовать.`,
-  });
-
-  const ids = items.map((s) => `${esc(s.emoji || '•')} <code>${esc(s.custom_emoji_id)}</code>`).join('\n');
-  return ctx.say(
-    `${sent.ok ? '📨 Тестовое сообщение отправлено.' : `⚠️ Telegram не принял сообщение: ${esc(sent.description || '')}`}\n\n` +
-      `<b>ID эмодзи из набора</b> (понадобятся для замены значков):\n${ids}`,
-  );
-}
-
-/** Уведомление всем администраторам о новой заявке. */
-export async function notifyAdminsNewOrder(app, order) {
-  const results = await Promise.all(
-    app.admins.map((id) =>
-      app.tg.call('sendMessage', {
-        chat_id: id,
-        text: adminOrderText(order, app.tz, `🆕 <b>Новая заявка ${orderNo(order.id)}</b>`),
-        parse_mode: 'HTML',
-        reply_markup: adminOrderKeyboard(order),
-      }),
-    ),
-  );
-  if (!results.some((r) => r.ok)) {
-    console.error('[admin] не удалось уведомить ни одного администратора (проверьте ADMIN_CHAT_ID и что админ нажал /start)');
-  }
-}
-
-/** Роутер callback-кнопок вида adm:*. */
-export async function handleAdminCallback(ctx, parts) {
-  if (!isAdmin(ctx.app, ctx.chatId)) return { alert: 'Нет доступа' };
-  const [, action, a, b] = parts;
-  // Уходя к списку/карточке, сбрасываем незавершённый ввод суммы или ответа,
-  // чтобы случайный текст потом не был принят за сумму.
-  if (['home', 'list', 'view'].includes(action)) await ctx.app.store.clearState(ctx.chatId);
-  switch (action) {
-    case 'home': return adminHome(ctx);
-    case 'list': return adminList(ctx, a, b);
-    case 'view': return adminView(ctx, Number(a));
-    case 'set': return adminSet(ctx, Number(a), b);
-    case 'reply': return adminReplyStart(ctx, a, b);
-    case 'inv': return adminInvoiceStart(ctx, Number(a));
-    case 'invq': return adminInvoiceQuick(ctx, Number(a), b);
-    case 'invsend': return adminInvoiceSend(ctx);
-    case 'refund': return adminRefundAsk(ctx, Number(a));
-    case 'refundok': return adminRefundDo(ctx, Number(a));
-    default: return { alert: 'Неизвестное действие' };
-  }
+  const results = await Promise.all([
+    tg.call('setMyCommands', {
+      commands: [
+        { command: 'start', description: 'Главное меню' },
+        { command: 'catalog', description: 'Каталог услуг' },
+        { command: 'orders', description: 'Мои заявки' },
+        { command: 'faq', description: 'Частые вопросы' },
+        { command: 'about', description: 'О студии' },
+        { command: 'contact', description: 'Связаться' },
+        { command: 'help', description: 'Справка' },
+        { command: 'cancel', description: 'Отменить действие' },
+      ],
+    }),
+    tg.call('setMyDescription', {
+      description: 'Xuvru Studio — разработка Telegram-ботов под ваши задачи. Каталог услуг, стоимость и оформление заявки.',
+    }),
+    tg.call('setMyShortDescription', { short_description: 'Разработка Telegram-ботов под ключ' }),
+  ]);
+  const ok = results.every((r) => r.ok);
+  return ctx.say(ok ? 'Готово: команды и описание бота обновлены.' : 'Часть настроек не применилась — подробности в логах воркера.');
 }
