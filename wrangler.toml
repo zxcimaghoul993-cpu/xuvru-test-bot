@@ -16,4 +16,4 @@ compatibility_date = "2025-09-01"
 # 2) Скопируйте его ID и вставьте ниже (ID — не секрет).
 [[kv_namespaces]]
 binding = "ORDERS"
-id = "PASTE_KV_NAMESPACE_ID_HERE"
+id = "b1aa473583814ce6bde41fa1084270e1"
