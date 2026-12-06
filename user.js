@@ -401,4 +401,4 @@ async function sendMessageToStudio(ctx, text) {
     return ctx.say('Не получилось доставить сообщение. Попробуйте позже.', backToMenu());
   }
   return ctx.say('✅ Сообщение отправлено. Мы ответим в этом чате.', backToMenu());
-}
+           }
