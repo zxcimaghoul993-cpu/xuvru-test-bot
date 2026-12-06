@@ -1,0 +1,19 @@
+# Xuvru Studio — Telegram-бот на Cloudflare Workers.
+#
+# ВАЖНО: секреты и ID админа сюда НЕ пишем. Они задаются в панели Cloudflare:
+#   TELEGRAM_TOKEN, ADMIN_CHAT_ID, WEBHOOK_SECRET  (тип "Secret").
+# Если задать переменные здесь, при каждом деплое они будут перезаписывать
+# значения из панели.
+
+# Если у вас уже есть воркер с ботом — впишите сюда ТОЧНО его имя,
+# тогда деплой обновит его, а webhook менять не придётся.
+name = "xuvru-studio-bot"
+main = "index.js"
+compatibility_date = "2025-09-01"
+
+# Хранилище заявок (бесплатный Workers KV).
+# 1) Cloudflare → Storage & Databases → KV → Create namespace
+# 2) Скопируйте его ID и вставьте ниже (ID — не секрет).
+[[kv_namespaces]]
+binding = "ORDERS"
+id = "PASTE_KV_NAMESPACE_ID_HERE"
