@@ -1,7 +1,7 @@
 // Функции администратора: панель, списки заявок, статусы, ответ клиенту,
 // выставление счёта в звёздах и возврат.
 
-import { LIMITS, STAR_RATE_RUB, SERVICES, getService, starsFor } from './config.js';
+import { LIMITS, STAR_RATE_RUB, SERVICES, EMOJI_PACK, getService, starsFor } from './config.js';
 import { render } from './telegram.js';
 import {
   esc, LINE, orderNo, STATUS, statusText, btn, urlBtn, kb, fmtRub, payLine,
@@ -338,6 +338,41 @@ export async function adminHandlePhoto(ctx, msg) {
     text: `✅ Фото для «${esc(svc.title)}» сохранено. Откройте каталог и проверьте.`,
     reply_markup: kb([[btn('🛍 Открыть каталог', 'cat')]]),
   });
+}
+
+/**
+ * /check — проверка премиум-эмодзи. Бот берёт набор EMOJI_PACK, достаёт custom_emoji_id
+ * и отправляет сообщение с тегами <tg-emoji>. Если эмодзи в сообщении анимированные
+ * из набора — боту это разрешено; если обычные — нет (или не хватает прав у бота).
+ */
+export async function adminCheckEmoji(ctx) {
+  const { tg } = ctx.app;
+  const r = await tg.call('getStickerSet', { name: EMOJI_PACK });
+  if (!r.ok) {
+    return ctx.say(`Не удалось получить набор <code>${esc(EMOJI_PACK)}</code>: ${esc(r.description || 'ошибка Telegram')}`);
+  }
+  const set = r.result;
+  if (set.sticker_type !== 'custom_emoji') {
+    return ctx.say(`Набор «${esc(set.title)}» — не набор премиум-эмодзи (тип: ${esc(set.sticker_type)}).`);
+  }
+  const items = (set.stickers || []).filter((s) => s.custom_emoji_id).slice(0, 8);
+  if (!items.length) return ctx.say('В наборе нет эмодзи с custom_emoji_id.');
+
+  const tag = (s) => `<tg-emoji emoji-id="${esc(s.custom_emoji_id)}">${esc(s.emoji || '⭐')}</tg-emoji>`;
+  const sent = await tg.call('sendMessage', {
+    chat_id: ctx.chatId,
+    parse_mode: 'HTML',
+    text:
+      `<b>${items.map(tag).join(' ')} Тест премиум-эмодзи</b>\n${LINE}\n` +
+      `Набор: «${esc(set.title)}», эмодзи в нём: ${set.stickers.length}.\n` +
+      `Если выше вы видите эмодзи из этого набора — бот может их использовать.`,
+  });
+
+  const ids = items.map((s) => `${esc(s.emoji || '•')} <code>${esc(s.custom_emoji_id)}</code>`).join('\n');
+  return ctx.say(
+    `${sent.ok ? '📨 Тестовое сообщение отправлено.' : `⚠️ Telegram не принял сообщение: ${esc(sent.description || '')}`}\n\n` +
+      `<b>ID эмодзи из набора</b> (понадобятся для замены значков):\n${ids}`,
+  );
 }
 
 /** Уведомление всем администраторам о новой заявке. */
